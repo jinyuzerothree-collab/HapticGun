@@ -1,19 +1,20 @@
 package com.hapticgun.watch
 
 /**
- * 枪械目录（UI-SPEC 定稿层级）：
- *   无畏契约 → 步枪 / 刀 → （刀直接列表；步枪分 幻象/暴徒）→ 具体枪（皮肤）→ 射击页
- *
- * 目录来源 = /sdcard/hapticgun_skins 的皮肤文件夹名：
- *   暴徒/幻象关键字 → 步枪分类；其余 → 刀分类。
+ * 枪械目录：
+ *   无畏契约 → 步枪（暴徒/幻象） / 近战刀 / 自定义 → 具体皮肤 → 射击页
+ * 支持按开关隐藏/显示「不完全开发」皮肤。
  */
 object WeaponCatalog {
 
     data class Weapon(val name: String, val skin: SkinRepo.Skin?)
 
-    /** @param group "vandal" | "phantom" | "melee" */
-    fun weapons(ctx: android.content.Context, group: String): List<Weapon> {
-        val skins = SkinRepo.listSkins(ctx)
+    fun weapons(
+        ctx: android.content.Context,
+        group: String,
+        includeIncomplete: Boolean = false,
+    ): List<Weapon> {
+        val skins = SkinRepo.listSkins(ctx).filter { includeIncomplete || !it.isIncomplete }
         return when (group) {
             "vandal" -> skins.filter { it.name.contains("暴徒") }.map { Weapon(it.name, it) }
             "phantom" -> skins.filter { it.name.contains("幻象") }.map { Weapon(it.name, it) }
@@ -22,9 +23,14 @@ object WeaponCatalog {
         }
     }
 
-    /** 步枪分类是否可用（有幻象或暴徒才显示该入口） */
-    fun hasRifleSplit(ctx: android.content.Context): Boolean =
-        SkinRepo.listSkins(ctx).any { it.name.contains("暴徒") || it.name.contains("幻象") }
+    fun hasRifleSplit(ctx: android.content.Context, includeIncomplete: Boolean = false): Boolean =
+        SkinRepo.listSkins(ctx)
+            .filter { includeIncomplete || !it.isIncomplete }
+            .any { it.name.contains("暴徒") || it.name.contains("幻象") }
 
-    fun count(ctx: android.content.Context, group: String): Int = weapons(ctx, group).size
+    fun count(ctx: android.content.Context, group: String, includeIncomplete: Boolean = false): Int =
+        weapons(ctx, group, includeIncomplete).size
+
+    fun incompleteCount(ctx: android.content.Context): Int =
+        SkinRepo.listSkins(ctx).count { it.isIncomplete }
 }

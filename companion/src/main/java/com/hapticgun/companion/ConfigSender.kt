@@ -1,39 +1,50 @@
 package com.hapticgun.companion
 
-import android.content.Context
-import com.google.android.gms.wearable.DataClient
-import com.google.android.gms.wearable.DataMap
-import com.google.android.gms.wearable.PutDataMapRequest
-import com.google.android.gms.wearable.Wearable
 import kotlinx.serialization.json.Json
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * 配置下发通道：Wearable Data Layer（MessageClient 亦可，DataMap 自带时间戳防重放）。
- *
- * 协议：
- *   路径 /gunconfig
- *   DataMap key "json" = GunConfig JSON
- * 手表端 ConfigListenerService 收到后解析并存 filesDir。
- *
- * 注意：要求手表与手机安装【同包名】App？不——Data Layer 的发送方可以是手机上的
- * com.hapticgun.companion，接收方手表 App 的包名需与手机端一致才能被默认节点路由。
- * 因此手表端 applicationId 也用 com.hapticgun.companion（或发送时指定 node）。
- * 为简单起见：两端统一包名 com.hapticgun（手机与手表不同 APK、同包名）。
+ * 局域网直连配置下发通道（对接手表端 GunSyncServer:8765，免 GMS 依赖，小米手机 100% 必通）。
  */
-class ConfigSender(context: Context) {
+class ConfigSender {
 
-    private val dataClient: DataClient = Wearable.getDataClient(context)
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun sendGunConfig(gun: GunConfig) {
-        val jsonStr = json.encodeToString(GunConfig.serializer(), gun)
-        val request = PutDataMapRequest.create("/gunconfig").apply {
-            dataMap.putString("json", jsonStr)
-            dataMap.putLong("ts", System.currentTimeMillis())
+    fun ping(hostIp: String, port: Int = 8765): Pair<Boolean, String> {
+        return try {
+            val conn = (URL("http://${hostIp.trim()}:$port/ping").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            val code = conn.responseCode
+            val body = conn.inputStream.bufferedReader().readText()
+            conn.disconnect()
+            (code == 200) to body
+        } catch (e: Exception) {
+            false to (e.message ?: "连接失败")
         }
-        dataClient.putDataItem(request.asPutDataRequest())
     }
 
-    /** 列出手表端当前配置（通过 MessageClient 请求-响应，后续实现） */
-    // suspend fun listWatchConfigs(): List<GunConfig> = ...
+    fun sendGunConfig(hostIp: String, gun: GunConfig, port: Int = 8765): Pair<Boolean, String> {
+        return try {
+            val payload = json.encodeToString(GunConfig.serializer(), gun).toByteArray(Charsets.UTF_8)
+            val conn = (URL("http://${hostIp.trim()}:$port/gunconfig").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setFixedLengthStreamingMode(payload.size)
+            }
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val body = conn.inputStream.bufferedReader().readText()
+            conn.disconnect()
+            (code == 200) to body
+        } catch (e: Exception) {
+            false to (e.message ?: "下发失败")
+        }
+    }
 }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +37,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,39 +66,47 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
 import androidx.wear.compose.material3.AppScaffold
-import androidx.wear.compose.material3.ListHeader
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import androidx.wear.compose.material3.TextButton
-import androidx.wear.compose.material3.TextButtonDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
 
 /**
- * HapticGun 主界面 v0.4.0（高性能 60fps 版）
- * - 启动后台预热皮肤目录，列表零阻塞
- * - 位图 LruCache + 异步解码 + 枪械页预加载横幅，甩腕 0ms 弹出
- * - 音效/视频落地全后台线程，纯黑 OLED 零渐变过绘 + GPU graphicsLayer 动画
+ * HapticGun v0.6.0 —— 现代暗夜极简电竞 UI + 实时甩腕校准 + 横幅全屏/居中 + 不完全开发皮肤开关 + 手机直连同步 + 开发者页
  */
 class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
 
     private val ui = MutableStateFlow(UiState())
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val videoPrepExecutor = Executors.newSingleThreadExecutor()
+    private val bgExecutor = Executors.newSingleThreadExecutor()
     private var bannerSeq = 0L
 
     private lateinit var bannerPlayer: BannerVideoPlayer
     private lateinit var engine: HapticEngine
     private lateinit var tracker: KillTracker
     private lateinit var air: AirTriggerEngine
+    private lateinit var syncServer: GunSyncServer
 
-    private val baseActions get() = Presets.baseActionList()
+    private val baseActions = Presets.baseActionList()
     private var customGuns: List<GunConfig> = emptyList()
     private val actionStepCounts = mutableMapOf<String, Int>()
     private var actionSeq = 0L
+
+    private val rowShape = RoundedCornerShape(16.dp)
+    private val pillShape = RoundedCornerShape(12.dp)
+
+    // 现代暗夜配色体系（纯黑 OLED + 炭灰卡片 + 无畏红点缀）
+    private val cardBg = Color(0xFF151922)
+    private val cardBorder = Color(0xFF262D3C)
+    private val accentRed = Color(0xFFFF4655)
+    private val accentRedBg = Color(0xFF2A141A)
+    private val accentCyan = Color(0xFF38BDF8)
+    private val accentGold = Color(0xFFFFD166)
+    private val textPrimary = Color(0xFFF1F5F9)
+    private val textSecondary = Color(0xFF94A3B8)
 
     private val clearBannerRunnable = Runnable {
         ui.update { it.copy(activeBanner = null) }
@@ -127,11 +137,11 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         mainHandler.postDelayed(clearActionRunnable, 750L)
     }
 
-    private fun gunsForGroup(group: String): List<GunConfig> {
+    private fun gunsForGroup(group: String, includeIncomplete: Boolean): List<GunConfig> {
         return if (group == "custom") {
             customGuns.ifEmpty { listOf(Presets.defaultRifle()) }
         } else {
-            WeaponCatalog.weapons(applicationContext, group)
+            WeaponCatalog.weapons(applicationContext, group, includeIncomplete)
                 .map { it.skin?.gunConfig() ?: Presets.defaultRifle() }
         }
     }
@@ -139,30 +149,52 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
     private val currentGun: GunConfig
         get() {
             val s = ui.value
-            val list = gunsForGroup(s.weaponGroup)
+            val list = gunsForGroup(s.weaponGroup, s.showIncompleteSkins)
             return list.getOrNull(s.gunIndex) ?: Presets.defaultRifle()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 启动即在后台预热 41 款皮肤目录，消除首次进枪械列表卡顿
         SkinRepo.preloadAsync(applicationContext)
 
         engine = HapticEngine(this)
         tracker = KillTracker(engine)
         air = AirTriggerEngine(this, this)
 
-        // 加载用户自定义设置（默认关闭击杀边框，标准灵敏度）
+        // 加载全部用户偏好设置
         val prefs = getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
         val savedBorder = prefs.getLong("banner_border_color", 0L)
-        val savedSens = prefs.getInt("sensitivity_level", 1).coerceIn(0, 2)
-        applySensitivity(savedSens)
-        ui.update { it.copy(bannerBorderColorHex = savedBorder, sensitivityLevel = savedSens) }
+        val savedFullScreen = prefs.getBoolean("banner_full_screen", true)
+        val savedSens = prefs.getFloat("custom_sensitivity", 1.00f).coerceIn(0.40f, 2.00f)
+        val savedShowIncomplete = prefs.getBoolean("show_incomplete_skins", false)
+        air.sensitivity = savedSens
+        ui.update {
+            it.copy(
+                bannerBorderColorHex = savedBorder,
+                bannerFullScreen = savedFullScreen,
+                customSensitivity = savedSens,
+                showIncompleteSkins = savedShowIncomplete,
+            )
+        }
 
         ConfigStore.loadAll(this).let { if (it.isNotEmpty()) customGuns = it }
         if (customGuns.isEmpty()) {
             customGuns = listOf(Presets.defaultRifle())
             ConfigStore.save(this, Presets.defaultRifle())
+        }
+
+        // 启动局域网同步接收服务（手机端一键下发自定义枪械）
+        syncServer = GunSyncServer(applicationContext) { newGun ->
+            runOnUiThread {
+                customGuns = ConfigStore.loadAll(this@MainActivity).ifEmpty { listOf(newGun) }
+                engine.playWaveform(longArrayOf(35, 30, 50), intArrayOf(180, 0, 240))
+                ui.update {
+                    it.copy(
+                        customGunsVersion = it.customGunsVersion + 1,
+                        lastSyncedGunName = newGun.name,
+                    )
+                }
+            }
         }
 
         bannerPlayer = BannerVideoPlayer(this)
@@ -192,35 +224,6 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 runOnUiThread {
                     mainHandler.removeCallbacks(clearBannerRunnable)
                     val seq = ++bannerSeq
-                    if (isVideo && path != null) {
-                        // 立即切换为全屏 5 杀遮罩，后台落地视频后自动播放
-                        ui.update {
-                            it.copy(
-                                activeBanner = UiState.KillBannerOverlay(
-                                    id = seq,
-                                    bitmapPath = null,
-                                    killNumber = killNumber,
-                                    isSpecial = isSpecial,
-                                    gunName = gunName,
-                                )
-                            )
-                        }
-                        videoPrepExecutor.execute {
-                            val f = SkinRepo.assetToFile(applicationContext, path, path.replace('/', '_'))
-                            if (f != null) {
-                                bannerPlayer.playOnce(f.absolutePath, maxDurationMs = 4500L) {
-                                    ui.update { cur ->
-                                        if (cur.activeBanner?.id == seq) cur.copy(activeBanner = null) else cur
-                                    }
-                                }
-                            } else {
-                                mainHandler.postDelayed(clearBannerRunnable, 2400L)
-                            }
-                        }
-                        return@runOnUiThread
-                    }
-
-                    // 静态横幅 / 5杀特效横幅（占满整个画面，枪械不显示，播完自动回枪）
                     bannerPlayer.stop()
                     ui.update {
                         it.copy(
@@ -244,11 +247,15 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 val state by ui.asStateFlow().collectAsStateWithLifecycle()
 
                 LaunchedEffect(state.page) {
-                    val keepOn = state.page == UiState.Page.GUN_DETAIL || state.page == UiState.Page.ACTION_DETAIL
-                    if (keepOn) {
+                    val needSensor = state.page == UiState.Page.GUN_DETAIL ||
+                        state.page == UiState.Page.ACTION_DETAIL ||
+                        state.page == UiState.Page.CALIBRATE
+                    if (needSensor) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        air.start()
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        air.stop()
                     }
                 }
 
@@ -266,13 +273,90 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                         UiState.Page.WEAPONS -> WeaponsScreen(state)
                         UiState.Page.GUN_DETAIL -> GunDetailScreen(state)
                         UiState.Page.SETTINGS -> SettingsScreen(state)
+                        UiState.Page.CALIBRATE -> CalibrateScreen(state)
+                        UiState.Page.ABOUT -> AboutScreen()
                     }
                 }
             }
         }
     }
 
-    /** 命中 8MB LruCache 时 0ms 同步返回；未命中时后台异步解码，永不阻塞 UI 主线程 */
+    // ── 通用现代暗夜组件 ──────────────────────────────────
+    @Composable
+    private fun SectionTitle(text: String, accent: Color = textSecondary) {
+        Text(
+            text = text,
+            color = accent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.8.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 6.dp),
+        )
+    }
+
+    @Composable
+    private fun ModernRowCard(
+        title: String,
+        subtitle: String? = null,
+        trailing: String? = null,
+        trailingColor: Color = textSecondary,
+        dotColor: Color? = null,
+        highlight: Boolean = false,
+        onClick: () -> Unit,
+    ) {
+        val bg = if (highlight) accentRedBg else cardBg
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 3.dp)
+                .background(bg, rowShape)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = if (highlight) Color.White else textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = if (highlight) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = textSecondary,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!trailing.isNullOrBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = trailing,
+                    color = if (highlight) accentRed else trailingColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+
     @Composable
     private fun rememberAssetBitmap(path: String?, maxDim: Int = 360): Bitmap? {
         if (path == null) return null
@@ -297,7 +381,8 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
     }
 
     private fun openGunDetail(group: String, index: Int) {
-        val list = gunsForGroup(group)
+        val inc = ui.value.showIncompleteSkins
+        val list = gunsForGroup(group, inc)
         val safeIdx = index.coerceIn(0, (list.size - 1).coerceAtLeast(0))
         val gun = list.getOrNull(safeIdx) ?: Presets.defaultRifle()
         dismissBannerNow()
@@ -328,7 +413,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
             .focusRequester(focusRequester)
     }
 
-    // ── 页面 1：体感动作（完整 13 款原版基础 + PRO 全解锁） ──
+    // ── 页面 1：主页（现代暗夜卡片列表，已去除所有 PRO 头衔） ──
     @Composable
     private fun ActionsScreen(state: UiState) {
         val listState = rememberLazyListState(
@@ -337,32 +422,25 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         ScreenScaffold(scrollState = listState, timeText = { }) {
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(top = 18.dp, bottom = 42.dp),
-                modifier = Modifier.fillMaxSize().wearRotary(listState),
+                contentPadding = PaddingValues(top = 18.dp, bottom = 44.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
             ) {
+                item { SectionTitle("HAPTICGUN", accent = accentRed) }
                 item {
-                    ListHeader {
-                        Text("体感动作", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
-                }
-                item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "无畏契约 枪械",
+                        subtitle = "甩腕击杀 · 横幅特效",
+                        trailing = "进入 ›",
+                        highlight = true,
                         onClick = { ui.update { it.copy(page = UiState.Page.GUNS) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 4.dp),
-                        colors = TextButtonDefaults.filledTextButtonColors(),
-                    ) { Text("无畏契约 枪械 →") }
+                    )
                 }
-                item {
-                    TextButton(
-                        onClick = { ui.update { it.copy(page = UiState.Page.SETTINGS) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 3.dp),
-                        colors = TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) { Text("设置（边框/灵敏度）") }
-                }
+                item { SectionTitle("体感动作") }
                 items(baseActions.size, key = { baseActions[it].key }) { i ->
                     val act = baseActions[i]
-                    val label = if (act.isPro) "${act.name} · PRO" else act.name
-                    TextButton(
+                    ModernRowCard(
+                        title = act.name,
+                        trailing = "›",
                         onClick = {
                             mainHandler.removeCallbacks(clearActionRunnable)
                             ui.update {
@@ -374,59 +452,84 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                                 )
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 3.dp),
-                        colors = if (i == state.actionIndex)
-                            TextButtonDefaults.filledTextButtonColors()
-                        else TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    )
+                }
+                item { SectionTitle("系统") }
+                item {
+                    ModernRowCard(
+                        title = "偏好设置",
+                        subtitle = "横幅 · 灵敏度 · 边框",
+                        trailing = "›",
+                        onClick = { ui.update { it.copy(page = UiState.Page.SETTINGS) } },
+                    )
+                }
+                item {
+                    ModernRowCard(
+                        title = "关于开发者",
+                        subtitle = "v0.6.0 · 酷安 @雪糕 Ovo",
+                        trailing = "›",
+                        onClick = { ui.update { it.copy(page = UiState.Page.ABOUT) } },
+                    )
                 }
             }
         }
     }
 
-    // ── 页面 2：无畏契约分类入口 ──────────────────────────
+    // ── 页面 2：无畏契约分类入口（含「不完全开发皮肤」开关） ──
     @Composable
     private fun GunsScreen(state: UiState) {
         val listState = rememberLazyListState()
-        val vandalCnt = remember { WeaponCatalog.count(applicationContext, "vandal") }
-        val phantomCnt = remember { WeaponCatalog.count(applicationContext, "phantom") }
-        val meleeCnt = remember { WeaponCatalog.count(applicationContext, "melee") }
+        val inc = state.showIncompleteSkins
+        val vandalCnt = remember(inc) { WeaponCatalog.count(applicationContext, "vandal", inc) }
+        val phantomCnt = remember(inc) { WeaponCatalog.count(applicationContext, "phantom", inc) }
+        val meleeCnt = remember(inc) { WeaponCatalog.count(applicationContext, "melee", inc) }
+        val incompleteCnt = remember { WeaponCatalog.incompleteCount(applicationContext) }
+
         ScreenScaffold(scrollState = listState, timeText = { }) {
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(top = 18.dp, bottom = 36.dp),
-                modifier = Modifier.fillMaxSize().wearRotary(listState),
+                contentPadding = PaddingValues(top = 18.dp, bottom = 44.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
             ) {
+                item { SectionTitle("无畏契约", accent = accentRed) }
                 item {
-                    ListHeader {
-                        Text("无畏契约", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
+                    ModernRowCard(
+                        title = "不完全开发皮肤",
+                        subtitle = if (inc) "已展开全部（+$incompleteCnt 款）" else "已隐藏 $incompleteCnt 款缺图/横幅",
+                        trailing = if (inc) "已开启" else "已隐藏",
+                        trailingColor = if (inc) accentCyan else textSecondary,
+                        onClick = { setShowIncompleteSkins(!inc) },
+                    )
                 }
                 item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "步枪",
+                        subtitle = "暴徒 $vandalCnt · 幻象 $phantomCnt",
+                        trailing = "${vandalCnt + phantomCnt} ›",
+                        highlight = true,
                         onClick = {
                             ui.update {
-                                if (WeaponCatalog.hasRifleSplit(applicationContext)) it.copy(page = UiState.Page.RIFLE_SPLIT)
+                                if (WeaponCatalog.hasRifleSplit(applicationContext, inc))
+                                    it.copy(page = UiState.Page.RIFLE_SPLIT)
                                 else it.copy(page = UiState.Page.WEAPONS, weaponGroup = "vandal", gunIndex = 0)
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 3.dp),
-                        colors = TextButtonDefaults.filledTextButtonColors(),
-                    ) { Text("步枪 (${vandalCnt + phantomCnt})") }
+                    )
                 }
                 item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "近战刀",
+                        trailing = "$meleeCnt ›",
                         onClick = { ui.update { it.copy(page = UiState.Page.WEAPONS, weaponGroup = "melee", gunIndex = 0) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 3.dp),
-                        colors = TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) { Text("近战刀 ($meleeCnt)") }
+                    )
                 }
                 item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "自定义枪械",
+                        subtitle = "支持手机端一键下发",
+                        trailing = "${customGuns.size} ›",
                         onClick = { ui.update { it.copy(page = UiState.Page.WEAPONS, weaponGroup = "custom", gunIndex = 0) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 3.dp),
-                        colors = TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) { Text("自定义") }
+                    )
                 }
             }
         }
@@ -436,32 +539,30 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
     @Composable
     private fun RifleSplitScreen(state: UiState) {
         val listState = rememberLazyListState()
-        val vandalCnt = remember { WeaponCatalog.count(applicationContext, "vandal") }
-        val phantomCnt = remember { WeaponCatalog.count(applicationContext, "phantom") }
+        val inc = state.showIncompleteSkins
+        val vandalCnt = remember(inc) { WeaponCatalog.count(applicationContext, "vandal", inc) }
+        val phantomCnt = remember(inc) { WeaponCatalog.count(applicationContext, "phantom", inc) }
         ScreenScaffold(scrollState = listState, timeText = { }) {
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(top = 18.dp, bottom = 36.dp),
-                modifier = Modifier.fillMaxSize().wearRotary(listState),
+                contentPadding = PaddingValues(top = 18.dp, bottom = 44.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
             ) {
+                item { SectionTitle("步枪分类", accent = accentRed) }
                 item {
-                    ListHeader {
-                        Text("步枪", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
-                }
-                item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "暴徒 Vandal",
+                        trailing = "$vandalCnt ›",
+                        highlight = true,
                         onClick = { ui.update { it.copy(page = UiState.Page.WEAPONS, weaponGroup = "vandal", gunIndex = 0) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 4.dp),
-                        colors = TextButtonDefaults.filledTextButtonColors(),
-                    ) { Text("暴徒 ($vandalCnt)") }
+                    )
                 }
                 item {
-                    TextButton(
+                    ModernRowCard(
+                        title = "幻象 Phantom",
+                        trailing = "$phantomCnt ›",
                         onClick = { ui.update { it.copy(page = UiState.Page.WEAPONS, weaponGroup = "phantom", gunIndex = 0) } },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 4.dp),
-                        colors = TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) { Text("幻象 ($phantomCnt)") }
+                    )
                 }
             }
         }
@@ -477,64 +578,76 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
             "vandal" -> "暴徒"
             "phantom" -> "幻象"
             "melee" -> "近战刀"
-            else -> "自定义"
+            else -> "自定义枪械"
         }
-        val weapons = remember(state.weaponGroup) {
+        val inc = state.showIncompleteSkins
+        val weapons = remember(state.weaponGroup, inc) {
             if (state.weaponGroup == "custom") emptyList()
-            else WeaponCatalog.weapons(applicationContext, state.weaponGroup)
+            else WeaponCatalog.weapons(applicationContext, state.weaponGroup, inc)
         }
+        val customList = remember(state.weaponGroup, state.customGunsVersion) {
+            if (state.weaponGroup == "custom") {
+                ConfigStore.loadAll(this@MainActivity).also { customGuns = it }
+            } else emptyList()
+        }
+        val ip = remember(state.page) { GunSyncServer.localIp() }
+
         ScreenScaffold(scrollState = listState, timeText = { }) {
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(top = 18.dp, bottom = 42.dp),
-                modifier = Modifier.fillMaxSize().wearRotary(listState),
+                contentPadding = PaddingValues(top = 18.dp, bottom = 44.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
             ) {
-                item {
-                    ListHeader {
-                        Text(title, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
-                }
+                item { SectionTitle(title, accent = accentRed) }
                 if (state.weaponGroup == "custom") {
-                    if (customGuns.isEmpty()) {
+                    item {
+                        ModernRowCard(
+                            title = "手机同步地址",
+                            subtitle = "$ip:${GunSyncServer.PORT}",
+                            trailing = "监听中",
+                            trailingColor = accentCyan,
+                            onClick = {},
+                        )
+                    }
+                    if (state.lastSyncedGunName.isNotBlank()) {
                         item {
                             Text(
-                                "暂无自定义枪械\n手机端编辑器下发",
+                                text = "最新收到：${state.lastSyncedGunName}",
+                                color = accentGold,
+                                fontSize = 10.sp,
                                 textAlign = TextAlign.Center,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                             )
                         }
-                    } else {
-                        items(customGuns.size, key = { customGuns[it].id }) { i ->
-                            val g = customGuns[i]
-                            TextButton(
-                                onClick = { openGunDetail("custom", i) },
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 3.dp),
-                                colors = TextButtonDefaults.filledTextButtonColors(),
-                            ) {
-                                Text(g.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
+                    }
+                    items(customList.size, key = { customList[it].id }) { i ->
+                        val g = customList[i]
+                        ModernRowCard(
+                            title = g.name,
+                            subtitle = "第 ${g.specialKillCount} 杀触发特效",
+                            trailing = "›",
+                            highlight = i == state.gunIndex,
+                            onClick = { openGunDetail("custom", i) },
+                        )
                     }
                 } else {
                     items(weapons.size, key = { weapons[it].name }) { i ->
                         val w = weapons[i]
-                        TextButton(
+                        val tag = if (w.skin?.isIncomplete == true) "开发中" else "›"
+                        ModernRowCard(
+                            title = w.name,
+                            trailing = tag,
+                            trailingColor = if (w.skin?.isIncomplete == true) accentGold else textSecondary,
+                            highlight = i == state.gunIndex,
                             onClick = { openGunDetail(state.weaponGroup, i) },
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 3.dp),
-                            colors = if (i == state.gunIndex)
-                                TextButtonDefaults.filledTextButtonColors()
-                            else TextButtonDefaults.filledVariantTextButtonColors(),
-                        ) {
-                            Text(w.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        )
                     }
                 }
             }
         }
     }
 
-    // ── 子页面：体感动作详情（原版待机图 ↔ 触发特效图 + 原版多段 WAV 音效） ──
+    // ── 子页面：体感动作详情（无 PRO 头衔，原版双态图 + 多段 WAV） ──
     @Composable
     private fun ActionDetailScreen(state: UiState) {
         val act = baseActions[state.actionIndex.coerceIn(baseActions.indices)]
@@ -586,9 +699,9 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     .clickable { triggerBaseAction(act, act.name) },
             ) {
                 Text(
-                    text = if (act.isPro) "${act.name} · PRO" else act.name,
-                    color = if (act.isPro) Color(0xFFFFD166) else Color.White,
-                    fontSize = 15.sp,
+                    text = act.name,
+                    color = textPrimary,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
@@ -601,7 +714,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.Center)
-                        .padding(horizontal = 30.dp, vertical = 44.dp),
+                        .padding(horizontal = 32.dp, vertical = 48.dp),
                 ) {
                     if (showBmp != null) {
                         Image(
@@ -616,7 +729,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                                 },
                         )
                     } else {
-                        Text(act.name, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text(act.name, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -629,7 +742,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     if (state.statusLine.isNotEmpty()) {
                         Text(
                             text = state.statusLine,
-                            color = Color(0xFFFFD166),
+                            color = accentGold,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             textAlign = TextAlign.Center,
@@ -637,7 +750,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     }
                     Text(
                         text = "甩腕或点按触发 · 左右滑切换",
-                        color = Color(0xFF7B8498),
+                        color = textSecondary,
                         fontSize = 9.sp,
                         modifier = Modifier.padding(top = 2.dp),
                     )
@@ -646,24 +759,25 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         }
     }
 
-    // ── 核心页面：枪械展示页 ↔ 全屏击杀横幅（零过绘瞬切） ──
+    // ── 核心页面：枪械展示页 ↔ 击杀横幅（支持全屏 / 居中模式） ──
     @Composable
     private fun GunDetailScreen(state: UiState) {
-        val guns = remember(state.weaponGroup) { gunsForGroup(state.weaponGroup) }
+        val guns = remember(state.weaponGroup, state.showIncompleteSkins, state.customGunsVersion) {
+            gunsForGroup(state.weaponGroup, state.showIncompleteSkins)
+        }
         val g = guns.getOrNull(state.gunIndex) ?: Presets.defaultRifle()
         val banners = g.skin?.killBanners.orEmpty()
         val chromaCount = banners.size
         val safeChroma = if (chromaCount > 0) state.chromaIndex % chromaCount else 0
         val activeBannerAsset = banners.getOrNull(safeChroma) ?: g.skin?.killBanner
 
-        // 后台预热当前枪的击杀横幅图与 1~5 杀音效文件，甩腕瞬间 0ms 弹出与出声
         LaunchedEffect(g.id, activeBannerAsset) {
             if (activeBannerAsset != null) {
                 SkinRepo.decodeAssetAsync(applicationContext, activeBannerAsset, maxDim = 360) {}
             }
             val sounds = g.skin?.killSounds?.values.orEmpty().toList()
             if (sounds.isNotEmpty()) {
-                videoPrepExecutor.execute {
+                bgExecutor.execute {
                     for (ap in sounds) {
                         SkinRepo.assetToFile(applicationContext, ap, ap.replace('/', '_'))
                     }
@@ -689,6 +803,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     overlay = banner,
                     specialTarget = g.specialKillCount.coerceAtLeast(1),
                     borderColorHex = state.bannerBorderColorHex,
+                    fullScreenMode = state.bannerFullScreen,
                     onTap = { tracker.onKill(g, safeChroma) },
                 )
             } else {
@@ -712,7 +827,6 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         }
     }
 
-    /** 平时 / 回枪页面：纯黑 OLED 全屏居中展示一把枪 */
     @Composable
     private fun GunShowcaseView(
         gun: GunConfig,
@@ -741,8 +855,8 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
             ) {
                 Text(
                     text = gun.name,
-                    color = Color.White,
-                    fontSize = 14.sp,
+                    color = textPrimary,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -750,13 +864,14 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 )
                 if (chromaCount > 1) {
                     Text(
-                        text = "横幅炫彩 ${chromaIndex + 1}/$chromaCount",
-                        color = Color(0xFF8BE9FD),
+                        text = "炫彩 ${chromaIndex + 1}/$chromaCount",
+                        color = accentCyan,
                         fontSize = 10.sp,
                         modifier = Modifier
                             .padding(top = 2.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF1A2230))
+                            .background(cardBg)
+                            .border(1.dp, cardBorder, RoundedCornerShape(8.dp))
                             .clickable(onClick = onCycleChroma)
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                     )
@@ -791,14 +906,15 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 16.dp),
+                    .padding(bottom = 14.dp),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF141821))
+                        .background(cardBg)
+                        .border(1.dp, cardBorder, RoundedCornerShape(12.dp))
                         .clickable(onClick = onResetCount)
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
@@ -806,12 +922,12 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                         val lit = i <= cyclePos
                         Box(
                             modifier = Modifier
-                                .size(if (i == target) 8.dp else 6.dp)
+                                .size(if (i == target) 7.dp else 6.dp)
                                 .clip(CircleShape)
                                 .background(
                                     when {
-                                        lit && i == target -> Color(0xFFFFD166)
-                                        lit -> Color(0xFFFF4655)
+                                        lit && i == target -> accentGold
+                                        lit -> accentRed
                                         else -> Color(0xFF3A4152)
                                     }
                                 )
@@ -820,14 +936,14 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = "$killCount 杀",
-                        color = if (cyclePos == target && killCount > 0) Color(0xFFFFD166) else Color(0xFFE2E6F0),
-                        fontSize = 11.sp,
+                        color = if (cyclePos == target && killCount > 0) accentGold else textPrimary,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                     )
                 }
                 Text(
                     text = "甩腕击杀 · 左右滑切枪",
-                    color = Color(0xFF7B8498),
+                    color = textSecondary,
                     fontSize = 9.sp,
                     modifier = Modifier.padding(top = 3.dp),
                 )
@@ -835,17 +951,15 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         }
     }
 
-    /** 甩腕击杀时：隐藏枪页，纯黑 OLED 60fps 击杀动画（冲击波扩散 + 砸入弹跳 + 五杀金色射线）且绝不遮挡横幅 */
     @Composable
     private fun FullScreenKillBanner(
         overlay: UiState.KillBannerOverlay,
         specialTarget: Int,
         borderColorHex: Long,
+        fullScreenMode: Boolean,
         onTap: () -> Unit,
     ) {
-        // 横幅砸入动画（从 1.32x 砸落至 1.0x 并回弹，模拟无畏契约击杀弹出质感）
-        val scale = remember(overlay.id) { Animatable(if (overlay.isSpecial) 1.38f else 1.26f) }
-        // 冲击波与光芒扩散进度（0f -> 1f）
+        val scale = remember(overlay.id) { Animatable(if (overlay.isSpecial) 1.35f else 1.24f) }
         val wave = remember(overlay.id) { Animatable(0f) }
 
         LaunchedEffect(overlay.id) {
@@ -868,7 +982,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         }
 
         val bannerBmp = rememberAssetBitmap(overlay.bitmapPath ?: "default_banner.png", maxDim = 380)
-        val accent = if (overlay.isSpecial) Color(0xFFFFC83D) else Color(0xFFFF4655)
+        val accent = if (overlay.isSpecial) Color(0xFFFFC83D) else accentRed
         val cyclePos = ((overlay.killNumber - 1) % specialTarget) + 1
         val borderMod = if (borderColorHex != 0L) {
             Modifier.border(
@@ -878,6 +992,14 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
             )
         } else Modifier
 
+        // 全屏覆盖 vs 居中精简比例切换
+        val bannerRatio = when {
+            fullScreenMode && overlay.isSpecial -> 0.86f
+            fullScreenMode -> 0.82f
+            overlay.isSpecial -> 0.60f
+            else -> 0.54f
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -886,15 +1008,13 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 .clickable(onClick = onTap),
             contentAlignment = Alignment.Center,
         ) {
-            // 底层纯黑 OLED 60fps 击杀冲击波与五杀金色光芒动画
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val p = wave.value
                 val alpha = (1f - p).coerceIn(0f, 1f)
                 val cx = size.width / 2f
                 val cy = size.height / 2f
-                val maxR = size.minDimension * 0.50f
+                val maxR = size.minDimension * if (fullScreenMode) 0.50f else 0.42f
 
-                // 主冲击波光环向外扩散
                 drawCircle(
                     color = accent.copy(alpha = alpha * if (overlay.isSpecial) 0.90f else 0.72f),
                     radius = maxR * (0.28f + 0.72f * p),
@@ -902,12 +1022,11 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     style = Stroke(width = (if (overlay.isSpecial) 10f else 6f) * (1f - p * 0.6f)),
                 )
 
-                // 五杀专属：第二圈余波 + 8 道放射金色能量射线
                 if (overlay.isSpecial) {
                     val p2 = ((p - 0.14f) / 0.86f).coerceIn(0f, 1f)
                     val a2 = (1f - p2).coerceIn(0f, 1f)
                     drawCircle(
-                        color = Color(0xFFFF4655).copy(alpha = a2 * 0.75f),
+                        color = accentRed.copy(alpha = a2 * 0.75f),
                         radius = maxR * (0.20f + 0.78f * p2),
                         center = Offset(cx, cy),
                         style = Stroke(width = 6f * (1f - p2 * 0.5f)),
@@ -917,7 +1036,7 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                         val rStart = maxR * (0.34f + 0.20f * p)
                         val rEnd = maxR * (0.58f + 0.40f * p)
                         drawLine(
-                            color = Color(0xFFFFD166).copy(alpha = alpha * 0.85f),
+                            color = accentGold.copy(alpha = alpha * 0.85f),
                             start = Offset(
                                 cx + (kotlin.math.cos(angle) * rStart).toFloat(),
                                 cy + (kotlin.math.sin(angle) * rStart).toFloat(),
@@ -932,14 +1051,13 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 }
             }
 
-            // 中央无遮挡击杀横幅主体
             if (bannerBmp != null) {
                 Image(
                     bitmap = bannerBmp.asImageBitmap(),
                     contentDescription = "kill banner",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .fillMaxSize(if (overlay.isSpecial) 0.82f else 0.78f)
+                        .fillMaxSize(bannerRatio)
                         .graphicsLayer {
                             scaleX = scale.value
                             scaleY = scale.value
@@ -948,11 +1066,10 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 )
             }
 
-            // 极简顶部五杀标记（无黑底遮罩，贴近圆屏上缘不挡横幅）
             if (overlay.isSpecial) {
                 Text(
                     text = "ACE",
-                    color = Color(0xFFFFD166),
+                    color = accentGold,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 2.sp,
@@ -962,7 +1079,6 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                 )
             }
 
-            // 极简底部连杀点（无黑底遮罩，贴近圆屏下缘绝不挡横幅）
             Row(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -978,12 +1094,389 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                             .clip(CircleShape)
                             .background(
                                 when {
-                                    overlay.isSpecial -> Color(0xFFFFD166)
-                                    lit -> Color(0xFFFF4655)
+                                    overlay.isSpecial -> accentGold
+                                    lit -> accentRed
                                     else -> Color(0xFF424856)
                                 }
                             )
                     )
+                }
+            }
+        }
+    }
+
+    // ── 设置保存方法 ──────────────────────────────────────
+    private fun setBorderColor(hex: Long) {
+        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
+            .edit().putLong("banner_border_color", hex).apply()
+        ui.update { it.copy(bannerBorderColorHex = hex) }
+    }
+
+    private fun setBannerFullScreen(full: Boolean) {
+        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
+            .edit().putBoolean("banner_full_screen", full).apply()
+        ui.update { it.copy(bannerFullScreen = full) }
+    }
+
+    private fun setCustomSensitivity(value: Float) {
+        val clamped = ((value * 20f).toInt() / 20f).coerceIn(0.40f, 2.00f)
+        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
+            .edit().putFloat("custom_sensitivity", clamped).apply()
+        air.sensitivity = clamped
+        ui.update { it.copy(customSensitivity = clamped) }
+    }
+
+    private fun setShowIncompleteSkins(show: Boolean) {
+        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
+            .edit().putBoolean("show_incomplete_skins", show).apply()
+        ui.update { it.copy(showIncompleteSkins = show, gunIndex = 0) }
+    }
+
+    // ── 偏好设置页 ────────────────────────────────────────
+    @Composable
+    private fun SettingsScreen(state: UiState) {
+        val listState = rememberLazyListState()
+        val borderOptions = remember {
+            listOf(
+                "关闭边框（默认）" to 0L,
+                "无畏红" to 0xFFFF4655L,
+                "冠军金" to 0xFFFFC83DL,
+                "科技青" to 0xFF00E5FFL,
+                "暗夜紫" to 0xFFA855F7L,
+                "纯白" to 0xFFFFFFFFL,
+            )
+        }
+        ScreenScaffold(scrollState = listState, timeText = { }) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(top = 18.dp, bottom = 44.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
+            ) {
+                item { SectionTitle("击杀横幅样式", accent = accentRed) }
+                item {
+                    ModernRowCard(
+                        title = "全屏覆盖",
+                        subtitle = "横幅放大铺满表盘",
+                        trailing = if (state.bannerFullScreen) "✓" else "",
+                        highlight = state.bannerFullScreen,
+                        onClick = { setBannerFullScreen(true) },
+                    )
+                }
+                item {
+                    ModernRowCard(
+                        title = "居中精简",
+                        subtitle = "横幅居中留黑更克制",
+                        trailing = if (!state.bannerFullScreen) "✓" else "",
+                        highlight = !state.bannerFullScreen,
+                        onClick = { setBannerFullScreen(false) },
+                    )
+                }
+
+                item { SectionTitle("甩腕灵敏度（越小越灵敏）", accent = accentCyan) }
+                item {
+                    ModernRowCard(
+                        title = "实时甩腕校准",
+                        subtitle = "甩一下立刻点停，自动测算",
+                        trailing = "测算 ›",
+                        highlight = true,
+                        onClick = {
+                            ui.update {
+                                it.copy(
+                                    calPeakDelta = 0f,
+                                    calPeakVec = 0f,
+                                    calSampled = false,
+                                    page = UiState.Page.CALIBRATE,
+                                )
+                            }
+                        },
+                    )
+                }
+                item {
+                    // 自定义步进微调条
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(cardBg)
+                            .border(1.dp, cardBorder, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF232A38))
+                                .clickable { setCustomSensitivity(state.customSensitivity - 0.05f) },
+                        ) {
+                            Text("-", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = String.format("%.2fx", state.customSensitivity),
+                                color = accentCyan,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text("自定义系数", color = textSecondary, fontSize = 9.sp)
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF232A38))
+                                .clickable { setCustomSensitivity(state.customSensitivity + 0.05f) },
+                        ) {
+                            Text("+", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                item {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 3.dp),
+                    ) {
+                        listOf("灵敏" to 0.75f, "标准" to 1.00f, "防误触" to 1.30f).forEach { (lbl, v) ->
+                            val sel = kotlin.math.abs(state.customSensitivity - v) < 0.03f
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (sel) accentRedBg else cardBg)
+                                    .border(1.dp, if (sel) accentRed else cardBorder, RoundedCornerShape(12.dp))
+                                    .clickable { setCustomSensitivity(v) }
+                                    .padding(vertical = 8.dp),
+                            ) {
+                                Text(lbl, color = if (sel) Color.White else textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                item { SectionTitle("皮肤显示") }
+                item {
+                    ModernRowCard(
+                        title = "不完全开发皮肤",
+                        subtitle = "缺专属枪皮或横幅的皮肤",
+                        trailing = if (state.showIncompleteSkins) "显示" else "隐藏",
+                        trailingColor = if (state.showIncompleteSkins) accentCyan else textSecondary,
+                        onClick = { setShowIncompleteSkins(!state.showIncompleteSkins) },
+                    )
+                }
+
+                item { SectionTitle("击杀边框颜色") }
+                items(borderOptions.size) { i ->
+                    val (label, hex) = borderOptions[i]
+                    val selected = state.bannerBorderColorHex == hex
+                    ModernRowCard(
+                        title = label,
+                        dotColor = if (hex != 0L) Color(hex) else null,
+                        trailing = if (selected) "✓" else "",
+                        highlight = selected,
+                        onClick = { setBorderColor(hex) },
+                    )
+                }
+
+                item { SectionTitle("关于") }
+                item {
+                    ModernRowCard(
+                        title = "开发者详情",
+                        subtitle = "酷安 @雪糕 Ovo · v0.6.0",
+                        trailing = "›",
+                        onClick = { ui.update { it.copy(page = UiState.Page.ABOUT) } },
+                    )
+                }
+            }
+        }
+    }
+
+    // ── 实时甩腕灵敏度校准页 ──────────────────────────────
+    @Composable
+    private fun CalibrateScreen(state: UiState) {
+        DisposableEffect(Unit) {
+            var peakD = 0f
+            var peakV = 0f
+            var lastUiMs = 0L
+            air.calibrationListener = { absD, vecD ->
+                var updated = false
+                if (absD > peakD && absD > 3.5f) {
+                    peakD = absD; updated = true
+                }
+                if (vecD > peakV && vecD > 5.0f) {
+                    peakV = vecD; updated = true
+                }
+                val now = System.currentTimeMillis()
+                if (updated && now - lastUiMs > 60L) {
+                    lastUiMs = now
+                    val dSnap = peakD
+                    val vSnap = peakV
+                    runOnUiThread {
+                        if (!ui.value.calSampled && (dSnap > 5.0f || vSnap > 6.5f)) {
+                            engine.playWaveform(longArrayOf(25), intArrayOf(180))
+                        }
+                        ui.update {
+                            it.copy(calPeakDelta = dSnap, calPeakVec = vSnap, calSampled = true)
+                        }
+                    }
+                }
+            }
+            onDispose {
+                air.calibrationListener = null
+            }
+        }
+
+        val suggested = if (state.calSampled) {
+            AirTriggerEngine.computeSensitivityFromPeak(state.calPeakDelta, state.calPeakVec)
+        } else state.customSensitivity
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Text(
+                    text = "实时灵敏度校准",
+                    color = accentCyan,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (state.calSampled) String.format("%.2fx", suggested) else "等待甩腕...",
+                    color = if (state.calSampled) accentGold else textPrimary,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Black,
+                )
+                Text(
+                    text = if (state.calSampled)
+                        "峰值 ${String.format("%.1f", state.calPeakVec)} m/s² · 点停即应用"
+                    else
+                        "按舒服力度甩一次，然后立即点停",
+                    color = textSecondary,
+                    fontSize = 10.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(0.92f),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cardBg)
+                            .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                            .clickable {
+                                ui.update { it.copy(calPeakDelta = 0f, calPeakVec = 0f, calSampled = false) }
+                                // 重置采样峰值：通过重启页面或直接清空监听重绑
+                                air.calibrationListener = null
+                                ui.update { it.copy(page = UiState.Page.SETTINGS) }
+                                mainHandler.post { ui.update { it.copy(page = UiState.Page.CALIBRATE) } }
+                            }
+                            .padding(vertical = 10.dp),
+                    ) {
+                        Text("重测", color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (state.calSampled) accentRed else Color(0xFF282F3E))
+                            .clickable(enabled = state.calSampled) {
+                                air.calibrationListener = null
+                                setCustomSensitivity(suggested)
+                                engine.playWaveform(longArrayOf(35, 30, 50), intArrayOf(200, 0, 255))
+                                ui.update { it.copy(page = UiState.Page.SETTINGS) }
+                            }
+                            .padding(vertical = 10.dp),
+                    ) {
+                        Text("点停并保存", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 开发者详情页（头像 + 署名 + 软件版本与版本号） ────
+    @Composable
+    private fun AboutScreen() {
+        val avatarBmp = rememberAssetBitmap("dev_avatar.jpg", maxDim = 256)
+        val listState = rememberLazyListState()
+        ScreenScaffold(scrollState = listState, timeText = { }) {
+            LazyColumn(
+                state = listState,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                contentPadding = PaddingValues(top = 20.dp, bottom = 36.dp, start = 20.dp, end = 20.dp),
+                modifier = Modifier.fillMaxSize().background(Color.Black).wearRotary(listState),
+            ) {
+                item {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .border(2.dp, accentCyan.copy(alpha = 0.85f), CircleShape)
+                            .background(cardBg),
+                    ) {
+                        if (avatarBmp != null) {
+                            Image(
+                                bitmap = avatarBmp.asImageBitmap(),
+                                contentDescription = "Developer Avatar",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+                item {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "酷安 @雪糕 Ovo",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "HapticGun · 空气投篮 & 无畏触觉枪",
+                        color = textSecondary,
+                        fontSize = 10.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                }
+                item {
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cardBg)
+                            .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                            .padding(vertical = 8.dp, horizontal = 12.dp),
+                    ) {
+                        Text("版本：v0.6.1", color = accentGold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("版本号：Build 18", color = textSecondary, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                        Text("仅学习交流 · 24小时内删除", color = textSecondary, fontSize = 9.sp, modifier = Modifier.padding(top = 4.dp))
+                    }
                 }
             }
         }
@@ -1004,7 +1497,6 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
                     onDragStart = { off ->
                         cfg.downX = off.x
                         cfg.downY = off.y
-                        // 放行左侧 52px 边缘手势给 Wear OS 系统右滑返回，绝不抢占退出手势
                         cfg.consumed = off.x < 52f
                     },
                     onDragEnd = { },
@@ -1030,112 +1522,11 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
         var consumed: Boolean = false
     }
 
-    private fun applySensitivity(level: Int) {
-        air.sensitivity = when (level) {
-            0 -> 0.78f   // 高灵敏
-            2 -> 1.28f   // 防误触
-            else -> 1.0f // 标准
-        }
-    }
-
-    private fun setBorderColor(hex: Long) {
-        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
-            .edit().putLong("banner_border_color", hex).apply()
-        ui.update { it.copy(bannerBorderColorHex = hex) }
-    }
-
-    private fun setSensitivityLevel(level: Int) {
-        val safe = level.coerceIn(0, 2)
-        getSharedPreferences("hapticgun_prefs", MODE_PRIVATE)
-            .edit().putInt("sensitivity_level", safe).apply()
-        applySensitivity(safe)
-        ui.update { it.copy(sensitivityLevel = safe) }
-    }
-
-    /** 设置页：自定义击杀圆环边框颜色（默认关闭）与甩腕灵敏度 */
-    @Composable
-    private fun SettingsScreen(state: UiState) {
-        val listState = rememberLazyListState()
-        val borderOptions = remember {
-            listOf(
-                "关闭边框（默认）" to 0L,
-                "无畏红" to 0xFFFF4655L,
-                "冠军金" to 0xFFFFC83DL,
-                "科技青" to 0xFF00E5FFL,
-                "暗夜紫" to 0xFFA855F7L,
-                "纯白" to 0xFFFFFFFFL,
-            )
-        }
-        val sensOptions = remember {
-            listOf(
-                "高灵敏（轻甩即出）" to 0,
-                "标准（推荐）" to 1,
-                "防误触（用力甩）" to 2,
-            )
-        }
-        ScreenScaffold(scrollState = listState, timeText = { }) {
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(top = 18.dp, bottom = 42.dp),
-                modifier = Modifier.fillMaxSize().wearRotary(listState),
-            ) {
-                item {
-                    ListHeader {
-                        Text("击杀边框颜色", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
-                }
-                items(borderOptions.size) { i ->
-                    val (label, hex) = borderOptions[i]
-                    val selected = state.bannerBorderColorHex == hex
-                    TextButton(
-                        onClick = { setBorderColor(hex) },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 3.dp),
-                        colors = if (selected)
-                            TextButtonDefaults.filledTextButtonColors()
-                        else TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            if (hex != 0L) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(hex))
-                                )
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(if (selected) "✓ $label" else label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                item {
-                    ListHeader {
-                        Text("甩腕灵敏度", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                    }
-                }
-                items(sensOptions.size) { i ->
-                    val (label, lv) = sensOptions[i]
-                    val selected = state.sensitivityLevel == lv
-                    TextButton(
-                        onClick = { setSensitivityLevel(lv) },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 3.dp),
-                        colors = if (selected)
-                            TextButtonDefaults.filledTextButtonColors()
-                        else TextButtonDefaults.filledVariantTextButtonColors(),
-                    ) {
-                        Text(if (selected) "✓ $label" else label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
-    }
-
     private fun parentOf(page: UiState.Page): UiState.Page = when (page) {
         UiState.Page.ACTION_DETAIL -> UiState.Page.ACTIONS
         UiState.Page.SETTINGS -> UiState.Page.ACTIONS
+        UiState.Page.CALIBRATE -> UiState.Page.SETTINGS
+        UiState.Page.ABOUT -> UiState.Page.ACTIONS
         UiState.Page.GUN_DETAIL -> UiState.Page.WEAPONS
         UiState.Page.WEAPONS -> if (ui.value.weaponGroup == "melee" || ui.value.weaponGroup == "custom")
             UiState.Page.GUNS else UiState.Page.RIFLE_SPLIT
@@ -1186,18 +1577,25 @@ class MainActivity : ComponentActivity(), AirTriggerEngine.Listener {
 
     override fun onResume() {
         super.onResume()
-        air.start()
+        val p = ui.value.page
+        if (p == UiState.Page.GUN_DETAIL || p == UiState.Page.ACTION_DETAIL || p == UiState.Page.CALIBRATE) {
+            air.start()
+        }
+        syncServer.start()
     }
 
     override fun onPause() {
         super.onPause()
         air.stop()
+        air.calibrationListener = null
+        syncServer.stop()
         mainHandler.removeCallbacks(clearActionRunnable)
         dismissBannerNow()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        syncServer.stop()
         mainHandler.removeCallbacks(clearBannerRunnable)
         mainHandler.removeCallbacks(clearActionRunnable)
         bannerPlayer.stop()

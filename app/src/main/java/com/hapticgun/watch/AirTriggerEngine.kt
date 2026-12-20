@@ -5,17 +5,14 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
 import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
  * 空气投篮 / 甩腕击杀手势检测（硬件加速度计 LSM6DSV，50Hz）。
- *
- * 三路径自动识别（兼容任意佩戴方向与轻重甩腕）：
- *  1. 蓄力上甩（投篮出手）：先向下蓄力 delta < -3.2，550ms 内上甩 delta > 4.8 → onShoot
- *  2. 三维矢量瞬变甩腕（Jerk）：任意方向手腕干脆一甩（20ms 矢量跳变 > 7.0 且 |delta| > 3.8）→ onShoot
- *  3. 强单峰甩腕：|delta| > 7.2 → onShoot
- *  4. 轻拍（拍球）：未蓄力的中等单峰 → onBounce
+ * 支持实时校准采样模式（calibrationListener），可按用户单次实测甩腕自动反算专属灵敏度。
  */
 class AirTriggerEngine(context: Context, private val listener: Listener) {
 
@@ -23,6 +20,9 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
         fun onShoot(strength: Float)
         fun onBounce(strength: Float)
     }
+
+    /** 实时校准监听器：在灵敏度测试页上报每帧的幅值增量与三维矢量突变 */
+    var calibrationListener: ((absDelta: Float, vecDelta: Float) -> Unit)? = null
 
     private val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -37,8 +37,11 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
     private var armed = false
     private var lastFire = 0L
     private var started = false
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
 
-    /** 灵敏度：1.0 默认；调低更灵敏，调高更防误触 */
+    /** 灵敏度系数：越小越灵敏（0.40 ~ 2.00，默认 1.00） */
+    @Volatile
     var sensitivity: Float = 1.0f
 
     private val listenerImpl = object : SensorEventListener {
@@ -61,26 +64,35 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
             } else 0f
             prevX = ax; prevY = ay; prevZ = az; hasPrev = true
 
-            val nowDown = delta < -THRESH_DOWN * sensitivity
-            val nowUp = delta > THRESH_UP * sensitivity
-            val nowSnap = (vecDelta > JERK_THRESH * sensitivity && absDelta > JERK_MIN_DELTA * sensitivity) ||
-                absDelta > DIRECT_PEAK_THRESH * sensitivity
+            // 校准模式：只上报原始峰值，不触发普通击杀
+            val cal = calibrationListener
+            if (cal != null) {
+                cal(absDelta, vecDelta)
+                return
+            }
+
+            val s = sensitivity.coerceIn(0.40f, 2.00f)
+            val nowDown = delta < -THRESH_DOWN * s
+            val nowUp = delta > THRESH_UP * s
+            val nowSnap = (vecDelta > JERK_THRESH * s && absDelta > JERK_MIN_DELTA * s) ||
+                absDelta > DIRECT_PEAK_THRESH * s
 
             if (now - lastFire > COOLDOWN_MS) {
                 when {
                     armed && nowUp && now - downAt <= RELEASE_WINDOW_MS -> {
                         lastFire = now
                         armed = false
-                        val strength = (delta / THRESH_UP).coerceIn(0.5f, 2.0f)
-                        android.util.Log.i("AirTrigger", "SHOOT(combo) delta=%.2f vec=%.2f".format(delta, vecDelta))
+                        val strength = (delta / (THRESH_UP * s)).coerceIn(0.5f, 2.0f)
                         listener.onShoot(strength)
                         return
                     }
                     nowSnap -> {
                         lastFire = now
                         armed = false
-                        val strength = (maxOf(vecDelta / JERK_THRESH, absDelta / DIRECT_PEAK_THRESH)).coerceIn(0.6f, 2.0f)
-                        android.util.Log.i("AirTrigger", "SHOOT(snap) delta=%.2f vec=%.2f".format(delta, vecDelta))
+                        val strength = maxOf(
+                            vecDelta / (JERK_THRESH * s),
+                            absDelta / (DIRECT_PEAK_THRESH * s),
+                        ).coerceIn(0.6f, 2.0f)
                         listener.onShoot(strength)
                         return
                     }
@@ -98,7 +110,7 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
                 }
             } else if (!armed && nowUp && now - lastFire > COOLDOWN_MS) {
                 lastFire = now
-                listener.onBounce(delta / THRESH_UP)
+                listener.onBounce(delta / (THRESH_UP * s))
             }
 
             if (armed && now - downAt > WINDOW_MS) {
@@ -113,8 +125,11 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
         if (started) return
         started = true
         hasPrev = false
-        android.util.Log.i("AirTrigger", "start() sensor=" + (accel?.name ?: "null"))
-        accel?.let { sm.registerListener(listenerImpl, it, SensorManager.SENSOR_DELAY_GAME) }
+        val t = HandlerThread("AirTriggerSensor").apply { start() }
+        val h = Handler(t.looper)
+        sensorThread = t
+        sensorHandler = h
+        accel?.let { sm.registerListener(listenerImpl, it, SensorManager.SENSOR_DELAY_GAME, h) }
     }
 
     fun stop() {
@@ -123,16 +138,29 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
         armed = false
         hasPrev = false
         sm.unregisterListener(listenerImpl)
+        sensorThread?.quitSafely()
+        sensorThread = null
+        sensorHandler = null
     }
 
     companion object {
-        private const val THRESH_DOWN = 5.5f          // m/s²：明显向下蓄力阈值（走路/放下手不误触）
-        private const val THRESH_UP = 8.5f            // m/s²：蓄力后干脆上甩阈值
-        private const val JERK_THRESH = 13.5f         // m/s²：单帧三维加速度矢量突变阈值（需明确甩腕）
-        private const val JERK_MIN_DELTA = 7.5f       // m/s²：配合矢量突变的最小幅值变化
-        private const val DIRECT_PEAK_THRESH = 14.0f  // m/s²：单次强甩直出阈值
-        private const val WINDOW_MS = 750L            // 蓄力有效窗口
-        private const val RELEASE_WINDOW_MS = 450L    // 蓄力后出手窗口
-        private const val COOLDOWN_MS = 850L          // 防抬手/放下手双触发及 4→5 杀过密连响
+        private const val THRESH_DOWN = 5.5f
+        private const val THRESH_UP = 8.5f
+        private const val JERK_THRESH = 13.5f
+        private const val JERK_MIN_DELTA = 7.5f
+        private const val DIRECT_PEAK_THRESH = 14.0f
+        private const val WINDOW_MS = 750L
+        private const val RELEASE_WINDOW_MS = 450L
+        private const val COOLDOWN_MS = 850L
+
+        /**
+         * 根据用户校准时捕获到的甩腕峰值，反算专属灵敏度系数（取峰值的 78% 作为触发门限）。
+         */
+        fun computeSensitivityFromPeak(peakDelta: Float, peakVec: Float): Float {
+            val fromVec = (peakVec * 0.78f) / JERK_THRESH
+            val fromDelta = (peakDelta * 0.78f) / DIRECT_PEAK_THRESH
+            val raw = maxOf(fromVec, fromDelta)
+            return ((raw * 20f).toInt() / 20f).coerceIn(0.45f, 1.80f)
+        }
     }
 }

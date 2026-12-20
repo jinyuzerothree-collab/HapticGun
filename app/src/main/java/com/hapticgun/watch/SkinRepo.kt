@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 
 /**
  * 皮肤仓库 —— 主源 = APK 内置 assets/skins/<皮肤名>/（免存储权限）。
- * 内置 8MB 位图 LruCache 与后台预热，彻底消除主线程 I/O 与重复解图卡顿。
+ * 标注「不完全开发」皮肤（无专属皮肤渲染图或无专属官方击杀横幅），支持默认隐藏与一键显示。
  */
 object SkinRepo {
 
@@ -22,6 +22,19 @@ object SkinRepo {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
 
+    /** 源头缺少专属皮肤图或专属横幅/音效的「不完全开发」皮肤集合（默认隐藏，可在设置/顶部开关开启） */
+    private val INCOMPLETE_SKIN_NAMES = setOf(
+        // 仅通用武器轮廓图（来自 01 音效小包，无专属枪皮图）
+        "掠夺者 暴徒", "光谱 幻象", "故障艺术 暴徒", "上古龙炎 暴徒", "离子 幻象",
+        "虚空遗器 暴徒", "奇点 幻象", "光明哨兵 暴徒", "弃王遗思 暴徒", "般若假面 幻象",
+        // 源头缺失专属横幅或音效（由默认横幅/同系列音效兜底）
+        "冠军 2022 幻象", "冠军 2022 蝴蝶刀",
+        "冠军 2023 暴徒", "冠军 2023 苦无",
+        "冠军 2026 风云断",
+        "圣契命澜 暴徒", "圣契命澜 套装刀",
+        "噬魂镰刀", "天罚之锤", "异星猎手小刀",
+    )
+
     data class Skin(
         val name: String,
         val displayIconPath: String?,
@@ -30,6 +43,7 @@ object SkinRepo {
         val bannerVideoPath: String?,
         val killSounds: Map<Int, String>,
         val successiveSound: String?,
+        val isIncomplete: Boolean = false,
     ) {
         private val cachedGunConfig: GunConfig by lazy {
             GunConfig(
@@ -56,13 +70,11 @@ object SkinRepo {
         fun gunConfig(): GunConfig = cachedGunConfig
     }
 
-    /** App 启动时在后台预扫皮肤目录，避免首次点进「无畏契约」主线程卡顿 */
     fun preloadAsync(ctx: Context) {
         val appCtx = ctx.applicationContext
         ioExecutor.execute { listSkins(appCtx) }
     }
 
-    /** 枚举 assets/skins/ 下所有皮肤目录（带内存缓存） */
     fun listSkins(ctx: Context): List<Skin> {
         cached?.let { return it }
         synchronized(this) {
@@ -91,6 +103,7 @@ object SkinRepo {
                         if ("kill_$n.mp3" in aud) n to "$base/audio/kill_$n.mp3" else null
                     }.toMap(),
                     successiveSound = if ("kill_successive.mp3" in aud) "$base/audio/kill_successive.mp3" else null,
+                    isIncomplete = skin in INCOMPLETE_SKIN_NAMES,
                 )
             }
             cached = out
@@ -98,11 +111,9 @@ object SkinRepo {
         }
     }
 
-    /** 零耗时读取内存缓存位图 */
     fun getCachedBitmap(path: String, maxDim: Int = 360): Bitmap? =
         bitmapCache.get("$path@$maxDim")
 
-    /** 解码 asset 位图（优先命中 8MB LruCache，未命中时缩小到 maxDim 解码并缓存） */
     fun decodeAsset(ctx: Context, path: String, maxDim: Int = 360): Bitmap? {
         val key = "$path@$maxDim"
         bitmapCache.get(key)?.let { return it }
@@ -128,7 +139,6 @@ object SkinRepo {
         }
     }
 
-    /** 异步解码并写入缓存 */
     fun decodeAssetAsync(ctx: Context, path: String, maxDim: Int = 360, onResult: (Bitmap?) -> Unit) {
         val hit = getCachedBitmap(path, maxDim)
         if (hit != null) {
@@ -142,7 +152,6 @@ object SkinRepo {
         }
     }
 
-    /** 复制 asset 到私有文件（建议在后台线程调用） */
     fun assetToFile(ctx: Context, assetPath: String, name: String): File? = try {
         val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val f = File(ctx.filesDir, "skin_media/$safeName").apply {

@@ -8,31 +8,44 @@ data class UiState(
     val weaponGroup: String = "vandal", // vandal | phantom | melee | custom
     val groupIndex: Int = 0,
     val gunIndex: Int = 0,
-    val chromaIndex: Int = 0,           // 当前枪械横幅炫彩索引
+    val chromaIndex: Int = 0,
     val actionIndex: Int = 0,
-    val actionTriggered: Boolean = false, // 体感动作触发瞬间切换原版特效图
+    val actionTriggered: Boolean = false,
     val actionTriggerSeq: Long = 0L,
-    val killCount: Int = 0,             // 当前枪的实时击杀数（驱动 UI 重组）
+    val killCount: Int = 0,
     val lastSpecial: Boolean = false,
     val statusLine: String = "",
-    val activeBanner: KillBannerOverlay? = null, // 非空时全屏显示击杀横幅并隐藏枪页
-    val bannerBorderColorHex: Long = 0L, // 0L = 默认关闭边框；非 0 为自定义 ARGB 颜色
-    val sensitivityLevel: Int = 1,       // 0=高灵敏 1=标准 2=防误触
+    val activeBanner: KillBannerOverlay? = null,
+    // 自定义设置项
+    val bannerBorderColorHex: Long = 0L,       // 0L = 关闭边框
+    val bannerFullScreen: Boolean = true,      // true=全屏覆盖，false=居中精简
+    val customSensitivity: Float = 1.00f,      // 0.40 ~ 2.00（越小越灵敏）
+    val showIncompleteSkins: Boolean = false,  // 默认隐藏不完全开发皮肤
+    // 实时灵敏度校准状态
+    val calPeakDelta: Float = 0f,
+    val calPeakVec: Float = 0f,
+    val calSampled: Boolean = false,
+    // 手机端同步状态
+    val customGunsVersion: Int = 0,
+    val lastSyncedGunName: String = "",
 ) {
     data class KillBannerOverlay(
         val id: Long,
-        val bitmapPath: String?,        // 静态横幅 asset 路径（可空，空时用纯矢量徽章）
+        val bitmapPath: String?,
         val killNumber: Int,
-        val isSpecial: Boolean,         // 第 5 杀 / ACE 特殊横幅
+        val isSpecial: Boolean,
         val gunName: String,
     )
 
     enum class Page {
-        ACTIONS, ACTION_DETAIL,
-        GUNS,          // 无畏契约：步枪/刀/自定义 分类入口
-        RIFLE_SPLIT,   // 步枪：暴徒 / 幻象
-        WEAPONS,       // 某分类下的具体枪列表
-        GUN_DETAIL,    // 枪械展示与甩腕射击页
-        SETTINGS,      // 自定义设置页（击杀边框色 / 甩腕灵敏度）
+        ACTIONS,
+        ACTION_DETAIL,
+        GUNS,
+        RIFLE_SPLIT,
+        WEAPONS,
+        GUN_DETAIL,
+        SETTINGS,
+        CALIBRATE,   // 实时甩腕灵敏度校准页
+        ABOUT,       // 开发者详情页（头像/署名/版本）
     }
 }
