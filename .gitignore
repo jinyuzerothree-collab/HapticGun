@@ -1,0 +1,31 @@
+# Gradle & Build
+.gradle/
+.kotlin/
+build/
+app/build/
+companion/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE & Local config
+.idea/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
+
+# Logs & crash dumps
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# Keystores, secrets & binaries
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.apk
+*.apks
+*.aab
