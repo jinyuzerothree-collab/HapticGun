@@ -13,8 +13,8 @@ android {
         applicationId "com.hapticgun.watch"
         minSdk 30
         targetSdk 34
-        versionCode 18
-        versionName "0.6.1"
+        versionCode 22
+        versionName "0.8.0"
     }
     buildTypes {
         release {
@@ -38,4 +38,6 @@ dependencies {
     implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
     // 序列化（手机端配置下发沿用）
     implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3'
+    // Wear OS 原生蓝牙 Data Layer / MessageClient 同步通道
+    implementation 'com.google.android.gms:play-services-wearable:18.1.0'
 }

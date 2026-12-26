@@ -8,11 +8,17 @@ android {
     namespace 'com.hapticgun.companion'
     compileSdk 35
     defaultConfig {
-        applicationId 'com.hapticgun.companion'
+        applicationId 'com.hapticgun.watch'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '0.6.0'
+        versionCode 10
+        versionName '0.8.0'
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

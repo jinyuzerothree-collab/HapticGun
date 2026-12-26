@@ -154,13 +154,16 @@ class AirTriggerEngine(context: Context, private val listener: Listener) {
         private const val COOLDOWN_MS = 850L
 
         /**
-         * 根据用户校准时捕获到的甩腕峰值，反算专属灵敏度系数（取峰值的 78% 作为触发门限）。
+         * 根据用户校准时捕获到的甩腕峰值，反算专属灵敏度系数：
+         * 校准时人通常会刻意甩得比平时更用力，取峰值的 58% 并钳位在 [0.55, 1.25]，
+         * 既保证日常同力度稳出，又绝不会算出高到甩不动的异常门限。
          */
         fun computeSensitivityFromPeak(peakDelta: Float, peakVec: Float): Float {
-            val fromVec = (peakVec * 0.78f) / JERK_THRESH
-            val fromDelta = (peakDelta * 0.78f) / DIRECT_PEAK_THRESH
+            val fromVec = (peakVec * 0.58f) / JERK_THRESH
+            val fromDelta = (peakDelta * 0.58f) / DIRECT_PEAK_THRESH
             val raw = maxOf(fromVec, fromDelta)
-            return ((raw * 20f).toInt() / 20f).coerceIn(0.45f, 1.80f)
+            val rounded = kotlin.math.round(raw * 20f) / 20f
+            return rounded.coerceIn(0.55f, 1.25f)
         }
     }
 }

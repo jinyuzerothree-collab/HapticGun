@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
 data class GunConfig(
     val id: String,                      // 唯一 ID（UUID）
     val name: String,                    // 显示名（如 "冠军 2021 暴徒"）
+    val category: String = "自定义",      // 分类：暴徒 / 幻象 / 近战刀 / 自定义 或任意新增类型
     val fireWaveform: List<PulseCfg>,    // 单次射击的振动波形（循环到松开扳机）
     val killWaveform: List<PulseCfg>,    // 普通击杀确认的短振动
     val reloadWaveform: List<PulseCfg>? = null,  // 换弹（可选）

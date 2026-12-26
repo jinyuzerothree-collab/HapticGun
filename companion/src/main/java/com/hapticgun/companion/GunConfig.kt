@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 data class GunConfig(
     val id: String,
     val name: String,
+    val category: String = "自定义",
     val fireWaveform: List<PulseCfg>,
     val killWaveform: List<PulseCfg>,
     val reloadWaveform: List<PulseCfg>? = null,

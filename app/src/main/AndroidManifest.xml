@@ -26,16 +26,20 @@
             </intent-filter>
         </activity>
 
-        <!-- 接收手机端下发的配置（Wearable Data Layer），后续启用 -->
-        <!--
+        <!-- Wear OS 原生蓝牙/Data Layer 同步接收服务 -->
         <service
-            android:name=".sync.ConfigListenerService"
+            android:name=".WearGunListenerService"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
-                <data android:scheme="wear" android:host="*" android:pathPrefix="/gunconfig" />
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/gun" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/hapticgun" />
             </intent-filter>
         </service>
-        -->
     </application>
 </manifest>

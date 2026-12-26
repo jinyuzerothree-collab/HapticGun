@@ -91,7 +91,7 @@ class KillTracker(private val engine: HapticEngine, private val state: KillState
     fun resetGun(gun: GunConfig) = state.resetGun(gun)
 }
 
-/** 后台线程音效播放器：文件提取与 MediaPlayer.prepare() 完全脱离主线程，零 UI 卡顿 */
+/** 后台线程音效播放器：使用 USAGE_MEDIA + FD 加载 + 失败自动重试，彻底杜绝偶发有震动无音效 */
 object SoundPlayer {
     private val audioExecutor = Executors.newSingleThreadExecutor()
     @Volatile
@@ -100,25 +100,33 @@ object SoundPlayer {
     fun playAsync(pathProvider: () -> String?) {
         audioExecutor.execute {
             val path = pathProvider() ?: return@execute
-            playInternal(path)
+            playInternal(path, retry = true)
         }
     }
 
     fun play(path: String) {
-        audioExecutor.execute { playInternal(path) }
+        audioExecutor.execute { playInternal(path, retry = true) }
     }
 
-    private fun playInternal(path: String) {
+    private fun playInternal(path: String, retry: Boolean) {
         try {
+            val file = File(path)
+            if (!file.exists() || file.length() == 0L) {
+                Log.w("SoundPlayer", "file missing or empty: $path")
+                return
+            }
             stopInternal()
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build()
                 )
-                setDataSource(path)
+                setVolume(1.0f, 1.0f)
+                file.inputStream().use { fis ->
+                    setDataSource(fis.fd)
+                }
                 setOnCompletionListener { player ->
                     if (current === player) current = null
                     runCatching { player.release() }
@@ -135,7 +143,12 @@ object SoundPlayer {
             current = mp
             Log.i("SoundPlayer", "play OK: $path")
         } catch (e: Exception) {
-            Log.w("SoundPlayer", "play failed: $path", e)
+            Log.w("SoundPlayer", "play failed (retry=$retry): $path", e)
+            stopInternal()
+            if (retry) {
+                runCatching { Thread.sleep(40) }
+                playInternal(path, retry = false)
+            }
         }
     }
 
@@ -144,6 +157,7 @@ object SoundPlayer {
         current = null
         if (old != null) {
             runCatching { if (old.isPlaying) old.stop() }
+            runCatching { old.reset() }
             runCatching { old.release() }
         }
     }

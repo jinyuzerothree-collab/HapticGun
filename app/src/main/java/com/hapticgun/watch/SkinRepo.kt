@@ -118,19 +118,24 @@ object SkinRepo {
         val key = "$path@$maxDim"
         bitmapCache.get(key)?.let { return it }
         return try {
+            val isLocalFile = path.startsWith("/")
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            ctx.assets.open(path).use { BitmapFactory.decodeStream(it, null, opts) }
+            if (isLocalFile) {
+                BitmapFactory.decodeFile(path, opts)
+            } else {
+                ctx.assets.open(path).use { BitmapFactory.decodeStream(it, null, opts) }
+            }
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
             var sample = 1
             while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) sample *= 2
-            val bmp = ctx.assets.open(path).use {
-                BitmapFactory.decodeStream(
-                    it,
-                    null,
-                    BitmapFactory.Options().apply {
-                        inSampleSize = sample
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = if (isLocalFile) {
+                BitmapFactory.decodeFile(path, decodeOpts)
+            } else {
+                ctx.assets.open(path).use { BitmapFactory.decodeStream(it, null, decodeOpts) }
             }
             if (bmp != null) bitmapCache.put(key, bmp)
             bmp
